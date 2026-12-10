@@ -14,6 +14,7 @@
 * Reject received frames that exceed the negotiated maximum frame size.
 * Keep `ReceiverOptions.MaxMessageSize` when the peer's ATTACH frame omits `max-message-size`. Previously the limit was replaced with zero (no limit).
 * Handle delivery IDs that wrap from 4294967295 to 0 in DISPOSITION frames. Previously a DISPOSITION for delivery ID 4294967295 made the session loop forever, and a range that crossed the wrap settled nothing.
+* Fix a hang in `Sender.Send` when a canceled transfer is rolled back after the sender loop exits.
 
 ## 1.7.0 (2026-06-08)
 

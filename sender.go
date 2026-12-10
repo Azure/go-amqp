@@ -283,6 +283,8 @@ func (s *Sender) send(ctx context.Context, msg *Message, opts *SendOptions) (Sen
 						// the write never happened so signal the mux to roll back the delivery count and link credit
 					case <-s.l.close:
 						// the link is going down
+					case <-s.l.done:
+						// the sender mux exited and can no longer roll back
 					}
 				}
 				return SendReceipt{}, frameCtx.Err

@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Azure/go-amqp/internal/encoding"
@@ -1941,4 +1943,125 @@ func TestReceiverOnDeliveryStateChangedNotFiredAfterSettle(t *testing.T) {
 	}
 
 	require.NoError(t, client.Close())
+}
+
+// Once a receiver has sent its DETACH its handle is no longer in use, and a flow frame
+// that references it makes the peer end the session (amqp:session:unattached-handle).
+// When the close is still in progress the mux must not send one, no matter what asks for it.
+func TestReceiverNoFlowAfterDetach(t *testing.T) {
+	// the mux picks at random between sending the flow frame and noticing that the link
+	// is closing, so a single attempt only catches a regression about half of the time.
+	const attempts = 25
+
+	tests := []struct {
+		label string
+		opts  ReceiverOptions
+		// trigger is called once per attempt, after the DETACH has been sent.
+		// it must make the mux want to send a flow frame.
+		trigger func(t *testing.T, netConn *fake.NetConn, r *Receiver, attempt int)
+	}{
+		{
+			label: "IssueCredit",
+			opts:  ReceiverOptions{Credit: -1},
+			trigger: func(t *testing.T, _ *fake.NetConn, r *Receiver, _ int) {
+				require.NoError(t, r.IssueCredit(1))
+			},
+		},
+		{
+			label: "SettledMessage",
+			opts:  ReceiverOptions{Credit: 1},
+			trigger: func(t *testing.T, netConn *fake.NetConn, r *Receiver, attempt int) {
+				// messages that arrive while the close is in progress can still be received.
+				// receiving a pre-settled one returns its credit to the peer with a flow frame.
+				// the fake peer sends one per attempt regardless of the credit it has been given.
+				payload, err := NewMessage([]byte("hello")).MarshalBinary()
+				require.NoError(t, err)
+				deliveryID := uint32(attempt)
+				format := uint32(0)
+				b, err := fake.EncodeFrame(frames.TypeAMQP, 0, &frames.PerformTransfer{
+					Handle:        0,
+					DeliveryID:    &deliveryID,
+					DeliveryTag:   []byte("tag"),
+					MessageFormat: &format,
+					Settled:       true,
+					Payload:       payload,
+				})
+				require.NoError(t, err)
+				netConn.SendFrame(b)
+				synctest.Wait()
+
+				ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+				defer cancel()
+				msg, err := r.Receive(ctx, nil)
+				require.NoError(t, err)
+				require.NotNil(t, msg)
+			},
+		},
+		{
+			label: "EchoRequest",
+			opts:  ReceiverOptions{Credit: -1},
+			trigger: func(t *testing.T, netConn *fake.NetConn, _ *Receiver, _ int) {
+				sendEchoFlowFrame(t, 0, netConn, 0)
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.label, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var detached atomic.Bool
+				var flowsAfterDetach atomic.Int32
+
+				responder := func(remoteChannel uint16, req frames.FrameBody) (fake.Response, error) {
+					switch fr := req.(type) {
+					case *frames.PerformDetach:
+						// the peer never acknowledges the DETACH, this keeps the close in progress
+						detached.Store(true)
+						return fake.Response{}, nil
+					case *frames.PerformFlow:
+						// ignore flow frames that don't reference a link, they're for the session
+						if detached.Load() && fr.Handle != nil {
+							flowsAfterDetach.Add(1)
+						}
+						return fake.Response{}, nil
+					}
+					return receiverFrameHandler(0, ReceiverSettleModeFirst)(remoteChannel, req)
+				}
+				netConn := fake.NewNetConn(responder, fake.NetConnOptions{})
+
+				ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+				client, err := NewConn(ctx, netConn, nil)
+				cancel()
+				require.NoError(t, err)
+				// closing the conn also ends its goroutines. without this a failure
+				// below panics because goroutines are left behind in the bubble.
+				defer func() {
+					require.NoError(t, client.Close())
+				}()
+
+				ctx, cancel = context.WithTimeout(context.Background(), time.Second)
+				session, err := client.NewSession(ctx, nil)
+				cancel()
+				require.NoError(t, err)
+
+				ctx, cancel = context.WithTimeout(context.Background(), time.Second)
+				r, err := session.NewReceiver(ctx, "source", &tt.opts)
+				cancel()
+				require.NoError(t, err)
+
+				ctx, cancel = context.WithTimeout(context.Background(), time.Second)
+				err = r.Close(ctx)
+				cancel()
+				require.ErrorIs(t, err, context.DeadlineExceeded)
+				synctest.Wait()
+				require.True(t, detached.Load(), "the DETACH wasn't sent")
+
+				for i := 0; i < attempts; i++ {
+					tt.trigger(t, netConn, r, i)
+					synctest.Wait()
+				}
+				require.Zero(t, flowsAfterDetach.Load(), "flow frames referencing the link were sent after the DETACH")
+			})
+		})
+	}
 }

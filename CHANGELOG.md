@@ -16,6 +16,7 @@
 * Handle delivery IDs that wrap from 4294967295 to 0 in DISPOSITION frames. Previously a DISPOSITION for delivery ID 4294967295 made the session loop forever, and a range that crossed the wrap settled nothing.
 * Fix a hang in `Sender.Send` when a canceled transfer is rolled back after the sender loop exits.
 * Don't send a FLOW frame that references a link after its DETACH frame has been sent. Previously a closing `Receiver` could do this when it issued or reclaimed credit, or replied to an echo request, and a closing `Sender` could do it when replying to an echo request. The peer treats the frame as a session error and ends the session.
+* `ConnOptions.MaxFrameSize` is no longer ignored when set to 512, the smallest valid value. Previously the default of 65536 was used instead.
 
 ## 1.7.0 (2026-06-08)
 

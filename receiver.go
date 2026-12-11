@@ -786,6 +786,7 @@ func (r *Receiver) mux(hooks receiverTestHooks) {
 // muxFlow sends tr to the session mux.
 // l.linkCredit will also be updated to `linkCredit`
 // properties, if non-nil, are attached as link-state properties on the outgoing flow frame.
+// once the detach performative has been sent no flow frame is sent, but l.linkCredit is still updated.
 func (r *Receiver) muxFlow(linkCredit uint32, drain bool, properties map[encoding.Symbol]any) error {
 	var (
 		deliveryCount = r.l.deliveryCount
@@ -808,6 +809,12 @@ func (r *Receiver) muxFlow(linkCredit uint32, drain bool, properties map[encodin
 		// if we're draining we don't want to touch our internal credit - we're not changing it so any issued credits
 		// are still valid until drain completes, at which point they will be naturally zeroed.
 		r.l.linkCredit = linkCredit
+	}
+
+	if r.l.closeInProgress {
+		// the link's handle is no longer in use once the detach has been sent.
+		// the peer ends the session if it receives a flow frame that references it.
+		return nil
 	}
 
 	select {
@@ -846,6 +853,12 @@ func (r *Receiver) muxHandleFrame(fr frames.FrameBody) error {
 				r.l.linkCredit = 0 // we have no active credits at this point.
 				r.creditor.EndDrain()
 			}
+			return nil
+		}
+
+		if r.l.closeInProgress {
+			// don't reply to the echo request, the link's handle
+			// is no longer in use now that the detach has been sent.
 			return nil
 		}
 

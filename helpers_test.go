@@ -39,6 +39,25 @@ func sendInitialFlowFrame(t require.TestingT, channel uint16, netConn *fake.NetC
 	netConn.SendFrame(b)
 }
 
+// sends a flow frame for the link with the echo flag set, the peer is asking for the link's state.
+func sendEchoFlowFrame(t require.TestingT, channel uint16, netConn *fake.NetConn, handle uint32) {
+	nextIncoming := uint32(0)
+	count := uint32(0)
+	credit := uint32(0)
+	b, err := fake.EncodeFrame(frames.TypeAMQP, channel, &frames.PerformFlow{
+		NextIncomingID: &nextIncoming,
+		IncomingWindow: 1000000,
+		OutgoingWindow: 1000000,
+		NextOutgoingID: nextIncoming + 1,
+		Handle:         &handle,
+		DeliveryCount:  &count,
+		LinkCredit:     &credit,
+		Echo:           true,
+	})
+	require.NoError(t, err)
+	netConn.SendFrame(b)
+}
+
 // standard frame handler for connecting/disconnecting etc.
 // returns zero-value, nil for unhandled frames.
 func senderFrameHandler(channel uint16, ssm encoding.SenderSettleMode) frameHandler {

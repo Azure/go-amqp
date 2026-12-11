@@ -570,6 +570,12 @@ func (s *Sender) muxHandleFrame(fr frames.FrameBody) error {
 			return nil
 		}
 
+		if s.l.closeInProgress {
+			// don't reply to the echo request, the link's handle
+			// is no longer in use now that the detach has been sent.
+			return nil
+		}
+
 		var (
 			// copy because sent by pointer below; prevent race
 			deliveryCount = s.l.deliveryCount

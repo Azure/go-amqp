@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -106,10 +107,26 @@ func TestConnOptions(t *testing.T) {
 			},
 		},
 		{
+			label: "ConnMaxFrameSize_Minimum",
+			opts: ConnOptions{
+				MaxFrameSize: 512,
+			},
+			verify: func(t *testing.T, c *Conn) {
+				require.EqualValues(t, 512, c.maxFrameSize)
+			},
+		},
+		{
 			label: "ConnMaxFrameSize_Invalid",
 			fails: true,
 			opts: ConnOptions{
 				MaxFrameSize: 128,
+			},
+		},
+		{
+			label: "ConnMaxFrameSize_JustBelowMinimum",
+			fails: true,
+			opts: ConnOptions{
+				MaxFrameSize: 511,
 			},
 		},
 		{
@@ -374,6 +391,39 @@ func TestCloseAsync(t *testing.T) {
 		require.Error(t, conn.Err())
 	case <-time.After(1 * time.Second):
 		t.Fatal("expected conn.Done() to be signaled")
+	}
+}
+
+func TestConnOpenMaxFrameSize(t *testing.T) {
+	for _, maxFrameSize := range []uint32{512, 513, 1024} {
+		t.Run(fmt.Sprint(maxFrameSize), func(t *testing.T) {
+			var sentOpen atomic.Pointer[frames.PerformOpen]
+			responder := func(remoteChannel uint16, req frames.FrameBody) (fake.Response, error) {
+				switch req := req.(type) {
+				case *fake.AMQPProto:
+					return newResponse(fake.ProtoHeader(fake.ProtoAMQP))
+				case *frames.PerformOpen:
+					sentOpen.Store(req)
+					return newResponse(fake.PerformOpen("container"))
+				case *frames.PerformClose:
+					return newResponse(fake.PerformClose(nil))
+				default:
+					return fake.Response{}, fmt.Errorf("unhandled frame %T", req)
+				}
+			}
+			netConn := fake.NewNetConn(responder, fake.NetConnOptions{})
+
+			ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
+			client, err := NewConn(ctx, netConn, &ConnOptions{MaxFrameSize: maxFrameSize})
+			cancel()
+			require.NoError(t, err)
+			require.NoError(t, client.Close())
+
+			// the OPEN frame must advertise the configured limit
+			open := sentOpen.Load()
+			require.NotNil(t, open)
+			require.Equal(t, maxFrameSize, open.MaxFrameSize)
+		})
 	}
 }
 

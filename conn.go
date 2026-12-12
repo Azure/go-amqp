@@ -304,7 +304,7 @@ func newConn(netConn net.Conn, opts *ConnOptions) (*Conn, error) {
 	}
 	if opts.MaxFrameSize > 0 && opts.MaxFrameSize < 512 {
 		return nil, fmt.Errorf("invalid MaxFrameSize value %d", opts.MaxFrameSize)
-	} else if opts.MaxFrameSize > 512 {
+	} else if opts.MaxFrameSize >= 512 {
 		c.maxFrameSize = opts.MaxFrameSize
 	}
 	if opts.MaxSessions > 0 {

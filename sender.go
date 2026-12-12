@@ -18,9 +18,10 @@ type Sender struct {
 	l         link
 	transfers chan transferEnvelope // sender uses to send transfer frames
 
-	mu              sync.Mutex // protects buf and nextDeliveryTag
+	mu              sync.Mutex // protects buf, nextDeliveryTag, and partialDelivery
 	buf             buffer.Buffer
 	nextDeliveryTag uint64
+	partialDelivery bool // a multi-frame delivery was started but not finished
 	rollback        chan struct{}
 
 	onLinkStateProperties  func(map[string]any)
@@ -221,6 +222,20 @@ func (s *Sender) send(ctx context.Context, msg *Message, opts *SendOptions) (Sen
 		}
 	}
 
+	// an earlier call gave up part way through a multi-frame delivery. it has
+	// to be aborted before another delivery can be started on the link.
+	if s.partialDelivery {
+		abort := frames.PerformTransfer{
+			Handle:  s.l.outputHandle,
+			Aborted: true,
+			Settled: true, // an aborted delivery is implicitly settled
+		}
+		if err := s.transfer(ctx, abort); err != nil {
+			return SendReceipt{}, err
+		}
+		s.partialDelivery = false
+	}
+
 	var (
 		maxPayloadSize = int64(s.l.session.conn.peerMaxFrameSize) - maxTransferFrameHeader
 	)
@@ -258,41 +273,12 @@ func (s *Sender) send(ctx context.Context, msg *Message, opts *SendOptions) (Sen
 			fr.Done = make(chan encoding.DeliveryState, 1)
 		}
 
-		// NOTE: we MUST send a copy of fr here since we modify it post send
-
-		frameCtx := frameContext{
-			Ctx:  ctx,
-			Done: make(chan struct{}),
+		if err := s.transfer(ctx, fr); err != nil {
+			return SendReceipt{}, err
 		}
 
-		select {
-		case s.transfers <- transferEnvelope{FrameCtx: &frameCtx, InputHandle: s.l.inputHandle, Frame: fr}:
-			// frame was sent to our mux
-		case <-s.l.done:
-			return SendReceipt{}, s.l.doneErr
-		case <-ctx.Done():
-			return SendReceipt{}, &Error{Condition: ErrCondTransferLimitExceeded, Description: fmt.Sprintf("credit limit exceeded for sending link %s", s.l.key.name)}
-		}
-
-		select {
-		case <-frameCtx.Done:
-			if frameCtx.Err != nil {
-				if !fr.More {
-					select {
-					case s.rollback <- struct{}{}:
-						// the write never happened so signal the mux to roll back the delivery count and link credit
-					case <-s.l.close:
-						// the link is going down
-					case <-s.l.done:
-						// the sender mux exited and can no longer roll back
-					}
-				}
-				return SendReceipt{}, frameCtx.Err
-			}
-			// frame was written to the network
-		case <-s.l.done:
-			return SendReceipt{}, s.l.doneErr
-		}
+		// the peer holds an incomplete delivery until the last frame has been written
+		s.partialDelivery = fr.More
 
 		// clear values that are only required on first message
 		fr.DeliveryID = nil
@@ -305,6 +291,47 @@ func (s *Sender) send(ctx context.Context, msg *Message, opts *SendOptions) (Sen
 		tag:  deliveryTag,
 		done: fr.Done,
 	}, nil
+}
+
+// transfer hands fr to the mux and waits for it to be written to the network.
+// s.mu must be held.
+//
+// fr is passed by value as the caller modifies its copy between frames.
+func (s *Sender) transfer(ctx context.Context, fr frames.PerformTransfer) error {
+	frameCtx := frameContext{
+		Ctx:  ctx,
+		Done: make(chan struct{}),
+	}
+
+	select {
+	case s.transfers <- transferEnvelope{FrameCtx: &frameCtx, InputHandle: s.l.inputHandle, Frame: fr}:
+		// frame was sent to our mux
+	case <-s.l.done:
+		return s.l.doneErr
+	case <-ctx.Done():
+		return &Error{Condition: ErrCondTransferLimitExceeded, Description: fmt.Sprintf("credit limit exceeded for sending link %s", s.l.key.name)}
+	}
+
+	select {
+	case <-frameCtx.Done:
+		if frameCtx.Err != nil {
+			if !fr.More {
+				select {
+				case s.rollback <- struct{}{}:
+					// the write never happened so signal the mux to roll back the delivery count and link credit
+				case <-s.l.close:
+					// the link is going down
+				case <-s.l.done:
+					// the sender mux exited and can no longer roll back
+				}
+			}
+			return frameCtx.Err
+		}
+		// frame was written to the network
+		return nil
+	case <-s.l.done:
+		return s.l.doneErr
+	}
 }
 
 // Address returns the link's address.

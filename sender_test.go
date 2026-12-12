@@ -1900,3 +1900,99 @@ func TestSenderNoEchoFlowAfterDetach(t *testing.T) {
 		require.Zero(t, flowsAfterDetach.Load(), "flow frames referencing the link were sent after the DETACH")
 	})
 }
+
+// A multi-frame delivery that's given up part way through must be aborted before the next
+// delivery is started on the link, else the peer sees two interleaved deliveries.
+func TestSenderSendAbortsPartialDelivery(t *testing.T) {
+	const (
+		maxReceiverFrameSize = 128
+		totalTransfers       = 8
+	)
+
+	for _, tc := range []struct {
+		name string
+		// number of transfers written before the context is cancelled
+		written int
+		// number of further Send calls that are made with a cancelled context
+		cancelledSends int
+	}{
+		{name: "after the first transfer", written: 1},
+		{name: "before the last transfer", written: totalTransfers - 1},
+		{name: "abort cancelled", written: 1, cancelledSends: 10},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var cancelFirstSend context.CancelFunc
+			var deliveryID uint32
+			transfers := make(chan frames.PerformTransfer, 2*totalTransfers)
+
+			responder := func(remoteChannel uint16, req frames.FrameBody) (fake.Response, error) {
+				switch tt := req.(type) {
+				case *frames.PerformOpen:
+					return newResponse(fake.EncodeFrame(frames.TypeAMQP, 0, &frames.PerformOpen{
+						ChannelMax:   65535,
+						ContainerID:  "container",
+						IdleTimeout:  time.Minute,
+						MaxFrameSize: maxReceiverFrameSize,
+					}))
+				case *frames.PerformTransfer:
+					transfers <- *tt
+					if tt.DeliveryID != nil {
+						deliveryID = *tt.DeliveryID
+					}
+					if len(transfers) == tc.written {
+						cancelFirstSend()
+					}
+					if tt.More || tt.Aborted {
+						return fake.Response{}, nil
+					}
+					return newResponse(fake.PerformDisposition(encoding.RoleReceiver, 0, deliveryID, nil, &encoding.StateAccepted{}))
+				default:
+					return senderFrameHandler(0, SenderSettleModeUnsettled)(remoteChannel, req)
+				}
+			}
+			netConn := fake.NewNetConn(responder, fake.NetConnOptions{})
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			client, err := NewConn(ctx, netConn, nil)
+			require.NoError(t, err)
+			session, err := client.NewSession(ctx, nil)
+			require.NoError(t, err)
+			snd, err := session.NewSender(ctx, "target", nil)
+			require.NoError(t, err)
+
+			sendInitialFlowFrame(t, 0, netConn, 0, 100)
+
+			firstCtx, cancelFirst := context.WithCancel(ctx)
+			defer cancelFirst()
+			cancelFirstSend = cancelFirst
+			require.Error(t, snd.Send(firstCtx, NewMessage(make([]byte, maxReceiverFrameSize*4)), nil))
+
+			cancelledCtx, cancelNow := context.WithCancel(ctx)
+			cancelNow()
+			for range tc.cancelledSends {
+				require.Error(t, snd.Send(cancelledCtx, NewMessage([]byte("test")), nil))
+			}
+
+			require.NoError(t, snd.Send(ctx, NewMessage([]byte("test")), nil))
+			require.NoError(t, client.Close())
+
+			require.Len(t, transfers, tc.written+2)
+			for i := range tc.written {
+				require.True(t, (<-transfers).More, "transfer %d", i)
+			}
+
+			abort := <-transfers
+			require.True(t, abort.Aborted)
+			require.False(t, abort.More)
+			require.Nil(t, abort.DeliveryID)
+			require.Empty(t, abort.Payload)
+
+			next := <-transfers
+			require.False(t, next.Aborted)
+			require.False(t, next.More)
+			require.NotNil(t, next.DeliveryID)
+			require.EqualValues(t, 1, *next.DeliveryID)
+		})
+	}
+}

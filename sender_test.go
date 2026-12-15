@@ -1906,7 +1906,9 @@ func TestSenderNoEchoFlowAfterDetach(t *testing.T) {
 func TestSenderSendAbortsPartialDelivery(t *testing.T) {
 	const (
 		maxReceiverFrameSize = 128
-		totalTransfers       = 8
+		// the 512 byte body plus 8 bytes for the data section header is sent as
+		// 62 byte payloads (the max frame size less the 66 byte transfer header)
+		totalTransfers = 9
 	)
 
 	for _, tc := range []struct {
@@ -1976,6 +1978,11 @@ func TestSenderSendAbortsPartialDelivery(t *testing.T) {
 
 			require.NoError(t, snd.Send(ctx, NewMessage([]byte("test")), nil))
 			require.NoError(t, client.Close())
+
+			// the mux has exited so the link's counters are safe to read
+			<-snd.l.done
+			require.EqualValues(t, 2, snd.l.deliveryCount, "the aborted delivery should consume exactly one credit")
+			require.EqualValues(t, 98, snd.l.linkCredit)
 
 			require.Len(t, transfers, tc.written+2)
 			for i := range tc.written {

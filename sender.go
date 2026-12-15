@@ -64,6 +64,12 @@ type SendOptions struct {
 // If the context's deadline expires or is cancelled before the operation
 // completes, the message is in an unknown state of transmission.
 //
+// If the message spans multiple transfer frames and only some of them were
+// sent, the message is aborted by the next call to Send or SendWithReceipt,
+// before that call sends its own message. If the abort can't be sent, that call
+// returns an error without sending its message. An aborted message counts
+// against the link's credit.
+//
 // If the peer rejects the message, an error is returned.
 //
 // Send is safe for concurrent use. Since only a single message can be
@@ -162,6 +168,12 @@ type SendWithReceiptOptions struct {
 //
 // If the context's deadline expires or is cancelled before the operation
 // completes, the message is in an unknown state of transmission.
+//
+// If the message spans multiple transfer frames and only some of them were
+// sent, the message is aborted by the next call to Send or SendWithReceipt,
+// before that call sends its own message. If the abort can't be sent, that call
+// returns an error without sending its message. An aborted message counts
+// against the link's credit.
 //
 // If the Sender has been configured with [SenderSettleModeSettled] an error is returned.
 //

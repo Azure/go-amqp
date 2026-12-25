@@ -39,6 +39,16 @@ func sendInitialFlowFrame(t require.TestingT, channel uint16, netConn *fake.NetC
 	netConn.SendFrame(b)
 }
 
+// sends a flow frame that only updates the session's incoming window.
+func sendSessionFlowFrame(t require.TestingT, channel uint16, netConn *fake.NetConn, nextIncomingID, window uint32) {
+	b, err := fake.EncodeFrame(frames.TypeAMQP, channel, &frames.PerformFlow{
+		NextIncomingID: &nextIncomingID,
+		IncomingWindow: window,
+	})
+	require.NoError(t, err)
+	netConn.SendFrame(b)
+}
+
 // sends a flow frame for the link with the echo flag set, the peer is asking for the link's state.
 func sendEchoFlowFrame(t require.TestingT, channel uint16, netConn *fake.NetConn, handle uint32) {
 	nextIncoming := uint32(0)

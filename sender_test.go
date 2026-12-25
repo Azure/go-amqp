@@ -761,6 +761,43 @@ func TestSenderSendTimeout(t *testing.T) {
 	require.NoError(t, client.Close())
 }
 
+// the peer's session window closes after the first frame of a multi-frame delivery.
+// the first Send is then canceled on a later frame, the second one on the frame that aborts the delivery.
+func TestSenderSendTimeoutSessionWindowClosed(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		netConn := fake.NewNetConn(senderFrameHandler(0, SenderSettleModeUnsettled), fake.NetConnOptions{})
+		client, err := NewConn(t.Context(), netConn, nil)
+		require.NoError(t, err)
+		defer func() { _ = client.Close() }()
+		client.peerMaxFrameSize = 128 // split the message into several frames
+		session, err := client.NewSession(t.Context(), nil)
+		require.NoError(t, err)
+		snd, err := session.NewSender(t.Context(), "target", nil)
+		require.NoError(t, err)
+
+		sendInitialFlowFrame(t, 0, netConn, 0, 100)
+		sendSessionFlowFrame(t, 0, netConn, 0, 1)
+		synctest.Wait()
+
+		for range 2 {
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			err = snd.Send(ctx, NewMessage(make([]byte, 512)), nil)
+			cancel()
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+		}
+
+		sendSessionFlowFrame(t, 0, netConn, 1, 100)
+		_, err = snd.SendWithReceipt(t.Context(), NewMessage([]byte("test")), nil)
+		require.NoError(t, err)
+		require.NoError(t, client.Close())
+
+		// the mux has exited so the link's counters are safe to read
+		<-snd.l.done
+		require.EqualValues(t, 2, snd.l.deliveryCount, "only the aborted and the last delivery should consume credit")
+		require.EqualValues(t, 98, snd.l.linkCredit)
+	})
+}
+
 func TestSenderSendMsgTooBig(t *testing.T) {
 	responder := func(remoteChannel uint16, req frames.FrameBody) (fake.Response, error) {
 		switch tt := req.(type) {

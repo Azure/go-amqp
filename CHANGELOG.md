@@ -18,6 +18,7 @@
 * Don't send a FLOW frame that references a link after its DETACH frame has been sent. Previously a closing `Receiver` could do this when it issued or reclaimed credit, or replied to an echo request, and a closing `Sender` could do it when replying to an echo request. The peer treats the frame as a session error and ends the session.
 * If `Sender.Send` or `Sender.SendWithReceipt` gives up part way through a multi-frame transfer, such as when the context is canceled, abort that message before sending the next one. Previously the next message was started on the link while the earlier one was still incomplete, which the peer treats as an error.
 * `ConnOptions.MaxFrameSize` is no longer ignored when set to 512, the smallest valid value. Previously the default of 65536 was used instead.
+* `Sender.Send` and `Sender.SendWithReceipt` now return when their context ends while the peer's session incoming window is closed. Previously they blocked until the window reopened.
 
 ## 1.7.0 (2026-06-08)
 

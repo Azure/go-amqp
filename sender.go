@@ -538,18 +538,23 @@ Loop:
 			select {
 			case s.l.session.txTransfer <- env:
 				debug.Log(2, "TX (Sender %p): mux transfer to Session: %d, %s", s, s.l.session.channel, env.Frame)
-				// decrement link-credit after entire message transferred
-				if !env.Frame.More {
-					s.l.deliveryCount++
-					s.l.linkCredit--
-					// we are the sender and we keep track of the peer's link credit
-					debug.Log(3, "TX (Sender %p): link: %s, link credit: %d", s, s.l.key.name, s.l.linkCredit)
-				}
-				continue Loop
+			case <-env.FrameCtx.Ctx.Done():
+				// the session didn't take the frame, e.g. the peer closed its incoming window.
+				// any credit charged below is returned by the rollback in Sender.transfer.
+				env.FrameCtx.Err = env.FrameCtx.Ctx.Err()
+				close(env.FrameCtx.Done)
 			case <-s.l.close:
 				continue Loop
 			case <-s.l.session.done:
 				continue Loop
+			}
+
+			// decrement link-credit after the last frame, whether it was transferred or canceled
+			if !env.Frame.More {
+				s.l.deliveryCount++
+				s.l.linkCredit--
+				// we are the sender and we keep track of the peer's link credit
+				debug.Log(3, "TX (Sender %p): link: %s, link credit: %d", s, s.l.key.name, s.l.linkCredit)
 			}
 
 		case <-closed:

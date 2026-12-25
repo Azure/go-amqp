@@ -796,7 +796,7 @@ type frameContext struct {
 	Done chan struct{}
 
 	// Err contains the context error.  MUST be set before closing Done and ONLY read if Done is closed.
-	// ONLY Conn.connWriter may write to this field.
+	// ONLY the goroutine that closes Done may write to this field.
 	Err error
 }
 

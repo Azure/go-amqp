@@ -66,6 +66,27 @@ func TestMarshalArrayInt64AsSmallLongArray(t *testing.T) {
 	require.EqualValues(t, arrayInt64([]int64{math.MaxInt8, math.MinInt8}), unmarshalled)
 }
 
+func TestMarshalMillisecondsSaturates(t *testing.T) {
+	const maxTTL = math.MaxUint32 * time.Millisecond
+
+	for _, tt := range []struct {
+		value time.Duration
+		want  time.Duration
+	}{
+		{value: 30 * 24 * time.Hour, want: 30 * 24 * time.Hour},
+		{value: maxTTL, want: maxTTL},
+		{value: maxTTL + time.Millisecond, want: maxTTL},
+		{value: 90 * 24 * time.Hour, want: maxTTL},
+	} {
+		buff := &buffer.Buffer{}
+		require.NoError(t, Milliseconds(tt.value).Marshal(buff))
+
+		var got Milliseconds
+		require.NoError(t, got.Unmarshal(buff))
+		require.Equal(t, tt.want, time.Duration(got))
+	}
+}
+
 func TestDecodeSmallInts(t *testing.T) {
 	t.Run("smallong", func(t *testing.T) {
 		buff := &buffer.Buffer{}

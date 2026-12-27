@@ -244,7 +244,8 @@ func tryReadNull(r *buffer.Buffer) bool {
 type Milliseconds time.Duration
 
 func (m Milliseconds) Marshal(wr *buffer.Buffer) error {
-	writeUint32(wr, uint32(m/Milliseconds(time.Millisecond)))
+	// the wire format is a uint, so saturate instead of wrapping to a shorter duration
+	writeUint32(wr, uint32(min(m/Milliseconds(time.Millisecond), math.MaxUint32)))
 	return nil
 }
 

@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 
 	"github.com/Azure/go-amqp/internal/buffer"
@@ -23,6 +24,10 @@ type Sender struct {
 	nextDeliveryTag uint64
 	partialDelivery bool // a multi-frame delivery was started but not finished
 	rollback        chan struct{}
+
+	// number of deliveries sent beyond the peer's current delivery-limit. only non-zero when the peer
+	// lowered the limit while deliveries were in flight, l.linkCredit is zero then. only used by the mux.
+	overLimit uint32
 
 	onLinkStateProperties  func(map[string]any)
 	onDeliveryStateChanged func(DeliveryState)
@@ -572,7 +577,12 @@ Loop:
 
 		case <-s.rollback:
 			s.l.deliveryCount--
-			s.l.linkCredit++
+			if s.overLimit > 0 {
+				// the peer lowered the limit below this delivery, so there's no credit to return
+				s.overLimit--
+			} else {
+				s.l.linkCredit++
+			}
 			debug.Log(3, "TX (Sender %p): rollback link: %s, link credit: %d", s, s.l.key.name, s.l.linkCredit)
 		}
 	}
@@ -595,15 +605,22 @@ func (s *Sender) muxHandleFrame(fr frames.FrameBody) error {
 
 		// the sender's link-credit variable MUST be set according to this formula when flow information is given by the receiver:
 		// link-credit(snd) := delivery-count(rcv) + link-credit(rcv) - delivery-count(snd)
-		linkCredit := *fr.LinkCredit - s.l.deliveryCount
+		unseen := s.l.deliveryCount
 		if fr.DeliveryCount != nil {
 			// DeliveryCount can be nil if the receiver hasn't processed
 			// the attach. That shouldn't be the case here, but it's
 			// what ActiveMQ does.
-			linkCredit += *fr.DeliveryCount
+			unseen -= *fr.DeliveryCount
 		}
 
+		// delivery counts are serial numbers that wrap, so their difference is signed.
+		// the result is negative if the receiver lowered the credit to less than the
+		// number of deliveries it hadn't seen yet. nothing can be sent in that case.
+		credit := int64(*fr.LinkCredit) - int64(int32(unseen))
+		linkCredit := uint32(min(max(credit, 0), math.MaxUint32))
+
 		s.l.linkCredit = linkCredit
+		s.overLimit = uint32(max(-credit, 0))
 
 		if !fr.Echo {
 			return nil

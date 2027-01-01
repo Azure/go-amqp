@@ -2003,3 +2003,198 @@ func TestSenderSendAbortsPartialDelivery(t *testing.T) {
 		})
 	}
 }
+
+// sends a flow frame for the link, asking for the link's state in return.
+func sendCreditFlowFrame(t require.TestingT, netConn *fake.NetConn, deliveryCount *uint32, linkCredit uint32) {
+	nextIncomingID := uint32(0)
+	handle := uint32(0)
+	b, err := fake.EncodeFrame(frames.TypeAMQP, 0, &frames.PerformFlow{
+		NextIncomingID: &nextIncomingID,
+		IncomingWindow: 1000000,
+		OutgoingWindow: 1000000,
+		NextOutgoingID: 1,
+		Handle:         &handle,
+		DeliveryCount:  deliveryCount,
+		LinkCredit:     &linkCredit,
+		Echo:           true,
+	})
+	require.NoError(t, err)
+	netConn.SendFrame(b)
+}
+
+// The peer can change the link credit while deliveries that it hasn't seen yet are in flight.
+func TestSenderFlowWithDeliveriesInFlight(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// the sender's delivery count before anything is sent
+		initialCount uint32
+		// number of messages sent before the peer's flow frame arrives
+		sent uint32
+		// contents of the peer's flow frame
+		deliveryCount *uint32
+		linkCredit    uint32
+		// expected credit, i.e. how many more messages can be sent
+		want uint32
+	}{
+		{name: "credit revoked", sent: 1, deliveryCount: uint32Ptr(0), linkCredit: 0, want: 0},
+		{name: "credit below in flight", sent: 5, deliveryCount: uint32Ptr(2), linkCredit: 1, want: 0},
+		{name: "credit equals in flight", sent: 3, deliveryCount: uint32Ptr(1), linkCredit: 2, want: 0},
+		{name: "credit above in flight", sent: 3, deliveryCount: uint32Ptr(1), linkCredit: 4, want: 2},
+		{name: "nothing in flight", sent: 3, deliveryCount: uint32Ptr(3), linkCredit: 2, want: 2},
+		{name: "maximum credit", sent: 3, deliveryCount: uint32Ptr(1), linkCredit: math.MaxUint32, want: math.MaxUint32 - 2},
+		{name: "count wrapped, credit below in flight", initialCount: math.MaxUint32 - 1, sent: 3, deliveryCount: uint32Ptr(math.MaxUint32), linkCredit: 1, want: 0},
+		{name: "count wrapped, credit above in flight", initialCount: math.MaxUint32 - 1, sent: 3, deliveryCount: uint32Ptr(math.MaxUint32), linkCredit: 4, want: 2},
+		{name: "count wrapped, maximum credit", initialCount: math.MaxUint32 - 1, sent: 3, deliveryCount: uint32Ptr(math.MaxUint32), linkCredit: math.MaxUint32, want: math.MaxUint32 - 2},
+		{name: "no delivery count, credit below in flight", sent: 2, linkCredit: 1, want: 0},
+		{name: "no delivery count, credit above in flight", sent: 2, linkCredit: 4, want: 2},
+		{name: "peer count ahead", sent: 1, deliveryCount: uint32Ptr(2), linkCredit: 1, want: 2},
+		{name: "peer count ahead, maximum credit", sent: 1, deliveryCount: uint32Ptr(2), linkCredit: math.MaxUint32, want: math.MaxUint32},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var transfers atomic.Uint32
+				echoes := make(chan frames.PerformFlow, 1)
+				responder := func(remoteChannel uint16, req frames.FrameBody) (fake.Response, error) {
+					switch fr := req.(type) {
+					case *frames.PerformTransfer:
+						transfers.Add(1)
+						return fake.Response{}, nil
+					case *frames.PerformFlow:
+						echoes <- *fr
+						return fake.Response{}, nil
+					}
+					return senderFrameHandler(0, SenderSettleModeUnsettled)(remoteChannel, req)
+				}
+				netConn := fake.NewNetConn(responder, fake.NetConnOptions{})
+
+				client, err := NewConn(t.Context(), netConn, nil)
+				require.NoError(t, err)
+				defer func() {
+					require.NoError(t, client.Close())
+				}()
+				session, err := client.NewSession(t.Context(), nil)
+				require.NoError(t, err)
+				snd, err := session.NewSender(t.Context(), "target", nil)
+				require.NoError(t, err)
+
+				// returns once the message has been sent, doesn't wait for it to be settled
+				send := func() error {
+					ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+					defer cancel()
+					_, err := snd.SendWithReceipt(ctx, NewMessage([]byte("test")), nil)
+					return err
+				}
+
+				// sends the flow frame and verifies the state in the sender's reply
+				flow := func(deliveryCount *uint32, linkCredit, wantCredit uint32) {
+					sendCreditFlowFrame(t, netConn, deliveryCount, linkCredit)
+					echo := <-echoes
+					require.Equal(t, tc.initialCount+transfers.Load(), *echo.DeliveryCount)
+					require.Equal(t, wantCredit, *echo.LinkCredit)
+				}
+
+				// the mux is idle so it's safe to change the count
+				synctest.Wait()
+				snd.l.deliveryCount = tc.initialCount
+
+				flow(&tc.initialCount, tc.sent, tc.sent)
+				for range tc.sent {
+					require.NoError(t, send())
+				}
+
+				flow(tc.deliveryCount, tc.linkCredit, tc.want)
+
+				// don't attempt to use up a very large credit
+				canSend := min(tc.want, 10)
+				for range canSend {
+					require.NoError(t, send())
+				}
+				if canSend == tc.want {
+					var amqpErr *Error
+					require.ErrorAs(t, send(), &amqpErr)
+					require.Equal(t, ErrCondTransferLimitExceeded, amqpErr.Condition)
+				}
+				require.Equal(t, tc.sent+canSend, transfers.Load())
+
+				// sending continues once the peer has caught up and grants more credit
+				caughtUp := tc.initialCount + transfers.Load()
+				flow(&caughtUp, 1, 1)
+				require.NoError(t, send())
+				require.Error(t, send())
+				require.Equal(t, tc.sent+canSend+1, transfers.Load())
+			})
+		})
+	}
+}
+
+// Rolling back a canceled transfer must not return credit that the peer has since revoked.
+func TestSenderSendCancelledAfterCreditRevoked(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var transfers atomic.Uint32
+		echoes := make(chan frames.PerformFlow, 10)
+		resumeWrites := make(chan struct{})
+		resumeMux := make(chan struct{})
+
+		responder := func(remoteChannel uint16, req frames.FrameBody) (fake.Response, error) {
+			switch fr := req.(type) {
+			case *frames.PerformTransfer:
+				transfers.Add(1)
+				return fake.Response{}, nil
+			case *frames.PerformFlow:
+				echoes <- *fr
+				<-resumeWrites
+				return fake.Response{}, nil
+			}
+			return senderFrameHandler(0, SenderSettleModeUnsettled)(remoteChannel, req)
+		}
+		netConn := fake.NewNetConn(responder, fake.NetConnOptions{})
+
+		client, err := NewConn(t.Context(), netConn, nil)
+		require.NoError(t, err)
+		defer func() {
+			require.NoError(t, client.Close())
+		}()
+		session, err := client.NewSession(t.Context(), nil)
+		require.NoError(t, err)
+		snd, err := newSenderForSession(t.Context(), session, "target", nil, senderTestHooks{
+			MuxTransfer: func() { <-resumeMux },
+		})
+		require.NoError(t, err)
+
+		// grant one credit. writing the reply blocks, so the transfer below can't be written yet.
+		deliveryCount := uint32(0)
+		sendCreditFlowFrame(t, netConn, &deliveryCount, 1)
+		synctest.Wait()
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		sendErr := make(chan error, 1)
+		go func() {
+			sendErr <- snd.Send(ctx, NewMessage([]byte("test")), nil)
+		}()
+		synctest.Wait()
+
+		// the mux has the transfer, queue the flow frame that revokes the credit behind it
+		sendCreditFlowFrame(t, netConn, &deliveryCount, 0)
+		synctest.Wait()
+		close(resumeMux)
+		synctest.Wait()
+
+		// the mux has processed both. cancel the transfer before it's written.
+		cancel()
+		close(resumeWrites)
+		require.ErrorIs(t, <-sendErr, context.Canceled)
+		synctest.Wait()
+
+		sendCtx, cancelSend := context.WithTimeout(t.Context(), time.Second)
+		defer cancelSend()
+		var amqpErr *Error
+		require.ErrorAs(t, snd.Send(sendCtx, NewMessage([]byte("test")), nil), &amqpErr)
+		require.Equal(t, ErrCondTransferLimitExceeded, amqpErr.Condition)
+		require.Zero(t, transfers.Load(), "a message was sent without credit")
+
+		// the first reply is for the initial credit, the second one for the revoked credit
+		require.EqualValues(t, 1, *(<-echoes).LinkCredit)
+		require.Zero(t, *(<-echoes).LinkCredit)
+	})
+}
